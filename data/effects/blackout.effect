@@ -1,0 +1,46 @@
+// Blackout — darkens the picture toward black by `amount` (0 untouched .. 1 black).
+// Alpha is kept unless fade_alpha is set, so the picture goes black rather than see-through.
+// Colour and alpha are scaled together when fading alpha, which is right for premultiplied input.
+
+uniform float4x4 ViewProj;
+uniform texture2d image;
+uniform float amount;
+uniform float fade_alpha;
+
+sampler_state def_sampler {
+	Filter    = Linear;
+	AddressU  = Clamp;
+	AddressV  = Clamp;
+};
+
+struct VertData {
+	float4 pos : POSITION;
+	float2 uv  : TEXCOORD0;
+};
+
+VertData VSDefault(VertData v_in)
+{
+	VertData v_out;
+	v_out.pos = mul(float4(v_in.pos.xyz, 1.0), ViewProj);
+	v_out.uv = v_in.uv;
+	return v_out;
+}
+
+float4 PSBlackout(VertData v_in) : TARGET
+{
+	float4 c = image.Sample(def_sampler, v_in.uv);
+	float k = 1.0 - saturate(amount);
+	c.rgb *= k;
+	if (fade_alpha > 0.5)
+		c.a *= k;
+	return c;
+}
+
+technique Draw
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSBlackout(v_in);
+	}
+}
