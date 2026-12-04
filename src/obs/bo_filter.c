@@ -25,11 +25,14 @@ struct bo_filter {
 	int curve;
 	bool fade_alpha;
 
-	/* hotkey lives on the parent source (libobs won't register one on a filter) */
+	/* Everything below is guarded by `lock` (add/remove/rename arrive on UI, websocket and
+	 * destruction threads; video_tick reads the mirror name). The hotkey lives on the parent source
+	 * because libobs won't register one on a filter. Lock order: lock, then libobs' hotkeys mutex. */
+	pthread_mutex_t lock;
 	obs_hotkey_id hotkey;
-	obs_source_t *hk_parent; /* compared only, never dereferenced */
-	struct dstr hk_name;     /* filter name it was registered under */
-	float hk_timer;
+	obs_source_t *hk_parent; /* valid while attached: filter_remove clears it before the parent goes */
+	struct dstr self_name;   /* this filter's name */
+	struct dstr mirror_name; /* private parent (Studio Mode copy): follow this public source's filter */
 };
 
 static const char *bo_get_name(void *unused)
@@ -53,31 +56,19 @@ static void bo_on_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hk, bool pr
 	obs_data_release(st);
 }
 
-static void bo_drop_hotkey(struct bo_filter *f)
+static void drop_hotkey_locked(struct bo_filter *f)
 {
 	if (f->hotkey != OBS_INVALID_HOTKEY_ID)
 		obs_hotkey_unregister(f->hotkey);
 	f->hotkey = OBS_INVALID_HOTKEY_ID;
 	f->hk_parent = NULL;
-	dstr_free(&f->hk_name);
 }
 
-/* (Re)registers the toggle hotkey on the current parent, named after the filter so several Blackout
- * filters on one source keep separate keys. A rename on the same parent carries the binding over. */
-static void bo_sync_hotkey(struct bo_filter *f)
+/* Registers the toggle hotkey on `parent`, named after the filter so several Blackout filters on one
+ * source keep separate keys. `keep` (may be NULL) is a binding to carry over from a rename. */
+static void register_hotkey_locked(struct bo_filter *f, obs_source_t *parent, obs_data_array_t *keep)
 {
-	obs_source_t *parent = obs_filter_get_parent(f->context);
-	const char *fname = obs_source_get_name(f->context);
-	if (!fname)
-		fname = "";
-	if (parent == f->hk_parent && f->hotkey != OBS_INVALID_HOTKEY_ID && dstr_cmp(&f->hk_name, fname) == 0)
-		return;
-	obs_data_array_t *keep = NULL;
-	if (f->hotkey != OBS_INVALID_HOTKEY_ID && parent == f->hk_parent)
-		keep = obs_hotkey_save(f->hotkey);
-	bo_drop_hotkey(f);
-	if (!parent)
-		goto done;
+	const char *fname = f->self_name.array ? f->self_name.array : "";
 	struct dstr name = {0}, desc = {0};
 	dstr_printf(&name, "blackout.toggle.%s", fname);
 	dstr_printf(&desc, "%s (%s)", obs_module_text("Blackout.Hotkey"), fname);
@@ -86,12 +77,84 @@ static void bo_sync_hotkey(struct bo_filter *f)
 	dstr_free(&desc);
 	if (f->hotkey != OBS_INVALID_HOTKEY_ID) {
 		f->hk_parent = parent;
-		dstr_copy(&f->hk_name, fname);
 		if (keep)
 			obs_hotkey_load(f->hotkey, keep);
 	}
-done:
-	obs_data_array_release(keep);
+}
+
+static void bo_filter_add(void *data, obs_source_t *parent)
+{
+	struct bo_filter *f = data;
+	pthread_mutex_lock(&f->lock);
+	drop_hotkey_locked(f);
+	dstr_free(&f->mirror_name);
+	if (parent && obs_obj_is_private(parent)) {
+		/* Studio Mode duplicate (or another private copy): no hotkey possible; follow the original */
+		const char *pname = obs_source_get_name(parent);
+		if (pname && *pname)
+			dstr_copy(&f->mirror_name, pname);
+	} else if (parent) {
+		register_hotkey_locked(f, parent, NULL);
+	}
+	pthread_mutex_unlock(&f->lock);
+}
+
+static void bo_filter_remove(void *data, obs_source_t *parent)
+{
+	(void)parent;
+	struct bo_filter *f = data;
+	pthread_mutex_lock(&f->lock);
+	drop_hotkey_locked(f);
+	dstr_free(&f->mirror_name);
+	pthread_mutex_unlock(&f->lock);
+}
+
+static void bo_on_rename(void *data, calldata_t *cd)
+{
+	struct bo_filter *f = data;
+	const char *new_name = calldata_string(cd, "new_name");
+	pthread_mutex_lock(&f->lock);
+	dstr_copy(&f->self_name, new_name ? new_name : "");
+	if (f->hk_parent) {
+		obs_source_t *parent = f->hk_parent;
+		obs_data_array_t *keep = obs_hotkey_save(f->hotkey);
+		drop_hotkey_locked(f);
+		register_hotkey_locked(f, parent, keep);
+		obs_data_array_release(keep);
+	}
+	pthread_mutex_unlock(&f->lock);
+}
+
+/* On a private copy: take the fade (and how it is drawn) from the same-named filter on the public
+ * original, so the hotkey, checkbox and websocket all drive what is on Program. */
+static bool bo_follow_original(struct bo_filter *f)
+{
+	struct dstr pname = {0}, fname = {0};
+	pthread_mutex_lock(&f->lock);
+	if (f->mirror_name.len) {
+		dstr_copy_dstr(&pname, &f->mirror_name);
+		dstr_copy_dstr(&fname, &f->self_name);
+	}
+	pthread_mutex_unlock(&f->lock);
+	bool ok = false;
+	if (pname.len && fname.len) {
+		obs_source_t *orig = obs_get_source_by_name(pname.array);
+		obs_source_t *of = orig ? obs_source_get_filter_by_name(orig, fname.array) : NULL;
+		if (of && strcmp(obs_source_get_unversioned_id(of), "om_blackout_filter") == 0) {
+			struct bo_filter *o = obs_obj_get_data(of);
+			if (o && o != f) {
+				f->fade = o->fade;
+				f->curve = o->curve;
+				f->fade_alpha = o->fade_alpha;
+				ok = true;
+			}
+		}
+		obs_source_release(of);
+		obs_source_release(orig);
+	}
+	dstr_free(&pname);
+	dstr_free(&fname);
+	return ok;
 }
 
 static void bo_update(void *data, obs_data_t *st)
@@ -125,6 +188,9 @@ static void *bo_create(obs_data_t *st, obs_source_t *context)
 	bfree(path);
 
 	f->hotkey = OBS_INVALID_HOTKEY_ID;
+	pthread_mutex_init(&f->lock, NULL);
+	dstr_copy(&f->self_name, obs_source_get_name(context) ? obs_source_get_name(context) : "");
+	signal_handler_connect(obs_source_get_signal_handler(context), "rename", bo_on_rename, f);
 	bo_update(f, st);
 	return f;
 }
@@ -132,7 +198,13 @@ static void *bo_create(obs_data_t *st, obs_source_t *context)
 static void bo_destroy(void *data)
 {
 	struct bo_filter *f = data;
-	bo_drop_hotkey(f);
+	signal_handler_disconnect(obs_source_get_signal_handler(f->context), "rename", bo_on_rename, f);
+	pthread_mutex_lock(&f->lock);
+	drop_hotkey_locked(f);
+	pthread_mutex_unlock(&f->lock);
+	pthread_mutex_destroy(&f->lock);
+	dstr_free(&f->self_name);
+	dstr_free(&f->mirror_name);
 	obs_enter_graphics();
 	gs_effect_destroy(f->effect);
 	obs_leave_graphics();
@@ -142,19 +214,10 @@ static void bo_destroy(void *data)
 static void bo_tick(void *data, float seconds)
 {
 	struct bo_filter *f = data;
+	if (bo_follow_original(f))
+		return;
 	bo_fade_set_target(&f->fade, (int)os_atomic_load_long(&f->want));
 	bo_fade_step(&f->fade, seconds, f->out_secs, f->in_secs);
-	f->hk_timer -= seconds;
-	if (f->hk_timer <= 0.0f) {
-		f->hk_timer = 0.25f;
-		bo_sync_hotkey(f);
-	}
-}
-
-static void bo_filter_remove(void *data, obs_source_t *parent)
-{
-	(void)parent;
-	bo_drop_hotkey(data);
 }
 
 static void bo_render(void *data, gs_effect_t *unused)
@@ -212,5 +275,6 @@ struct obs_source_info bo_filter_info = {
 	.video_render = bo_render,
 	.get_properties = bo_properties,
 	.get_defaults = bo_defaults,
+	.filter_add = bo_filter_add,
 	.filter_remove = bo_filter_remove,
 };

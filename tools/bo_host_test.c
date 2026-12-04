@@ -150,6 +150,7 @@ int main(int argc, char **argv)
 		return 2;
 	}
 	const char *plugin = argv[1], *out = argv[2], *image = argv[3];
+	setvbuf(stdout, NULL, _IONBF, 0);
 	base_set_log_handler(log_handler, NULL);
 	os_mkdirs(out);
 	char cfg[1024];
@@ -304,7 +305,6 @@ int main(int argc, char **argv)
 	obs_key_combination_t f13 = {.modifiers = 0, .key = OBS_KEY_F13};
 	obs_hotkey_load_bindings(h.id, &f13, 1);
 	obs_source_set_name(flt, "Fade A");
-	os_sleep_ms(500);
 	struct find_hk h2 = {.parent = clip, .name = "blackout.toggle.Fade A", .id = OBS_INVALID_HOTKEY_ID};
 	obs_enum_hotkeys(find_cb, &h2);
 	CHECK(h2.id != OBS_INVALID_HOTKEY_ID, "rename: hotkey re-registered under the new name");
@@ -320,12 +320,10 @@ int main(int argc, char **argv)
 	/* a second filter on the same source gets its own key */
 	obs_source_t *other = obs_source_create("om_blackout_filter", "Fade B", NULL, NULL);
 	obs_source_filter_add(clip, other);
-	os_sleep_ms(500);
 	struct find_hk h4 = {.parent = clip, .name = "blackout.toggle.Fade B", .id = OBS_INVALID_HOTKEY_ID};
 	obs_enum_hotkeys(find_cb, &h4);
 	CHECK(h4.id != OBS_INVALID_HOTKEY_ID && h4.id != h2.id, "second filter: own hotkey");
 	obs_source_filter_remove(clip, other);
-	os_sleep_ms(100);
 	h4.id = OBS_INVALID_HOTKEY_ID;
 	obs_enum_hotkeys(find_cb, &h4);
 	CHECK(h4.id == OBS_INVALID_HOTKEY_ID, "removed filter: hotkey unregistered");
@@ -372,6 +370,52 @@ int main(int argc, char **argv)
 
 	obs_source_filter_remove(clip, flt2);
 	obs_source_release(flt2);
+
+	/* Studio Mode puts a private duplicate of the scene on Program: its Blackout must follow the original */
+	obs_scene_t *scene = obs_scene_create("Show");
+	obs_sceneitem_t *item = obs_scene_add(scene, clip);
+	obs_source_t *sflt = obs_source_create("om_blackout_filter", "Blackout", NULL, NULL);
+	set(sflt, "fade_out", 0.0, 0);
+	set(sflt, "fade_in", 0.0, 0);
+	obs_source_filter_add(obs_scene_get_source(scene), sflt);
+	obs_scene_t *prog = obs_scene_duplicate(scene, "Show", OBS_SCENE_DUP_PRIVATE_REFS);
+	obs_set_output_source(0, obs_scene_get_source(prog));
+	os_sleep_ms(100);
+	snap(obs_scene_get_source(prog), out, "9-program-up", px);
+	CHECK(memcmp(at(px, 0.5, 0.5), at(ref, 0.5, 0.5), 4) == 0, "studio: program copy visible");
+	struct find_hk hs = {.parent = obs_scene_get_source(scene), .name = "blackout.toggle.Blackout",
+			     .id = OBS_INVALID_HOTKEY_ID};
+	obs_enum_hotkeys(find_cb, &hs);
+	CHECK(hs.id != OBS_INVALID_HOTKEY_ID, "studio: scene hotkey registered");
+	obs_hotkey_trigger_routed_callback(hs.id, true);
+	os_sleep_ms(150);
+	snap(obs_scene_get_source(prog), out, "10-program-black", px);
+	CHECK(lum(at(px, 0.5, 0.5)) <= 6, "studio: original's hotkey fades the program copy");
+	obs_scene_t *prog2 = obs_scene_duplicate(scene, "Show", OBS_SCENE_DUP_PRIVATE_REFS);
+	obs_set_output_source(0, obs_scene_get_source(prog2));
+	obs_scene_release(prog);
+	os_sleep_ms(150);
+	snap(obs_scene_get_source(prog2), out, "11-program-recut", px);
+	CHECK(lum(at(px, 0.5, 0.5)) <= 6, "studio: transitioning a faded scene keeps it black");
+	obs_set_output_source(0, clip);
+	obs_scene_release(prog2);
+	obs_source_filter_remove(obs_scene_get_source(scene), sflt);
+	obs_source_release(sflt);
+	obs_sceneitem_remove(item);
+	obs_scene_release(scene);
+
+	/* churn: add/rename/remove while the video thread runs — no crash, no leftover hotkeys */
+	for (int i = 0; i < (getenv("BO_NOCHURN") ? 0 : 300); i++) {
+		obs_source_t *c = obs_source_create("om_blackout_filter", "Churn", NULL, NULL);
+		obs_source_filter_add(clip, c);
+		obs_source_set_name(c, "Churn 2");
+		obs_source_filter_remove(clip, c);
+		obs_source_release(c);
+	}
+	os_sleep_ms(300);
+	struct find_hk hc = {.parent = clip, .name = "blackout.toggle.Churn 2", .id = OBS_INVALID_HOTKEY_ID};
+	obs_enum_hotkeys(find_cb, &hc);
+	CHECK(hc.id == OBS_INVALID_HOTKEY_ID, "churn: no hotkey left behind");
 	obs_set_output_source(0, NULL);
 	obs_source_release(clip);
 	free(ref);
